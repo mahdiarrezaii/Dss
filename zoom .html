@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>دوز آنلاین</title>
+<style>
+  * { box-sizing: border-box; font-family: Tahoma, sans-serif; }
+  body { margin: 0; min-height: 100vh; display: flex; justify-content: center; align-items: center;
+         background: linear-gradient(135deg, #1e3c72, #2a5298); padding: 16px; }
+  .screen { background: #fff; border-radius: 16px; padding: 24px; width: min(380px, 94vw);
+            box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+  .hidden { display: none !important; }
+  h2 { text-align: center; margin: 0 0 16px; color: #1e3c72; }
+  label { display: block; font-size: 13px; color: #555; margin: 10px 0 4px; }
+  input { width: 100%; padding: 12px; border: 1px solid #ccc; border-radius: 8px; font-size: 14px; }
+  button { width: 100%; padding: 12px; margin-top: 12px; background: #2a5298; color: #fff;
+           border: none; border-radius: 8px; font-size: 15px; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: wait; }
+  button.secondary { background: #6c7a89; }
+  #error { color: #c0392b; font-size: 13px; text-align: center; margin-top: 8px; min-height: 18px; }
+
+  #gameScreen { background: #fff; border-radius: 16px; padding: 16px; width: min(420px, 96vw);
+                box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+  #topBar { display: flex; justify-content: space-between; align-items: center;
+            background: #1e3c72; color: #fff; padding: 10px 14px; border-radius: 10px;
+            font-size: 14px; margin-bottom: 10px; }
+  #topBar button { width: auto; margin: 0; padding: 6px 12px; font-size: 12px;
+                   background: rgba(255,255,255,.2); }
+  #info { display: flex; justify-content: space-between; font-size: 13px; color: #444;
+          background: #f1f4f9; padding: 8px 12px; border-radius: 8px; margin-bottom: 10px; }
+  #turnBar { text-align: center; font-weight: bold; padding: 10px; border-radius: 8px;
+             background: #eef1ff; color: #1e3c72; margin-bottom: 12px; min-height: 42px;
+             display: flex; align-items: center; justify-content: center; word-break: break-all; }
+  #turnBar.win { background: #d4f8d4; color: #1a7a1a; }
+  #turnBar.lose { background: #ffdede; color: #a11; }
+  #turnBar.draw { background: #fff3cd; color: #8a6d00; }
+
+  #board { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .cell { aspect-ratio: 1; background: #e8edf7; border-radius: 12px; display: flex;
+          align-items: center; justify-content: center; font-size: 56px; font-weight: bold;
+          cursor: pointer; user-select: none; transition: background .15s, transform .1s; }
+  .cell:hover:not(.taken) { background: #d6e0f5; }
+  .cell.taken { cursor: not-allowed; }
+  .cell.x { color: #2a5298; }
+  .cell.o { color: #e74c3c; }
+  .cell.pop { animation: pop .2s ease-out; }
+  @keyframes pop { 0% { transform: scale(.6); } 100% { transform: scale(1); } }
+  .cell.win { background: #b8f0b8 !important; }
+
+  #bottomBtns { display: flex; gap: 8px; margin-top: 14px; }
+  #bottomBtns button { margin-top: 0; }
+</style>
+</head>
+<body>
+
+<div id="loginScreen" class="screen">
+  <h2>🎮 دوز آنلاین</h2>
+  <label>نام کاربری</label>
+  <input id="nameInput" maxlength="20" placeholder="مثلاً علی">
+  <label>کد اتاق (بین دو نفر مشترک)</label>
+  <input id="roomInput" maxlength="30" placeholder="مثلاً room-1234">
+  <button id="joinBtn" onclick="joinGame()">ورود به بازی</button>
+  <div id="error" role="alert"></div>
+</div>
+
+<div id="gameScreen" class="hidden">
+  <div id="topBar">
+    <span id="roomLabel">اتاق</span>
+    <button onclick="logout()">خروج</button>
+  </div>
+  <div id="info">
+    <span id="meLabel">شما: —</span>
+    <span id="oppLabel">حریف: —</span>
+  </div>
+  <div id="turnBar">در حال اتصال...</div>
+  <div id="board"></div>
+  <div id="bottomBtns">
+    <button class="secondary" onclick="requestReset()">🔄 بازی جدید</button>
+    <button class="secondary" onclick="copyRoomLink()">📋 کپی لینک اتاق</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+// آدرس سرور اختصاصی شما در Cloudflare
+const SERVER_URL = "https://dooz.mahdiar-rezaii1392.workers.dev";
+
+const PRESENCE_INTERVAL_MS = 3000; // ارسال سیگنال حضور هر ۳ ثانیه
+const RECONNECT_DELAY_MS = 2000;
+
+const WINS = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+
+let myName = "", mySessionId = "", roomId = "", myRole = null;
+let board = Array(9).fill(""), currentTurn = "X", gameOver = false;
+let opponent = { name: "", role: null, online: false };
+let ws = null, reconnectTimer = null, presenceTimer = null;
+
+const loginScreen = document.getElementById("loginScreen");
+const gameScreen = document.getElementById("gameScreen");
+const errorEl = document.getElementById("error");
+const boardEl = document.getElementById("board");
+const turnBar = document.getElementById("turnBar");
+const roomLabel = document.getElementById("roomLabel");
+const meLabel = document.getElementById("meLabel");
+const oppLabel = document.getElementById("oppLabel");
+const nameInput = document.getElementById("nameInput");
+const roomInput = document.getElementById("roomInput");
+
+function makeId() { return crypto.randomUUID ? crypto.randomUUID() : "id-" + Date.now() + "-" + Math.random().toString(36).slice(2); }
+function safeJson(str) { try { return JSON.parse(str); } catch (e) { return null; } }
+
+function send(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function renderBoard() {
+  boardEl.innerHTML = "";
+  board.forEach((val, i) => {
+    const c = document.createElement("div");
+    c.className = "cell" + (val ? " taken " + val.toLowerCase() : "");
+    c.textContent = val === "X" ? "✕" : val === "O" ? "◯" : "";
+    if (val) c.classList.add("pop");
+    c.onclick = () => makeMove(i);
+    boardEl.appendChild(c);
+  });
+}
+
+function updateTurnBar() {
+  turnBar.className = "";
+  if (!opponent.online) {
+    turnBar.textContent = "⏳ منتظر ورود حریف... (لینک اتاق را بفرست)";
+    return;
+  }
+  if (gameOver) return;
+  if (!myRole) { turnBar.textContent = "در حال تعیین نقش..."; return; }
+  turnBar.textContent = currentTurn === myRole ? "🎯 نوبت شماست (" + myRole + ")" : "⏳ نوبت حریف (" + currentTurn + ")";
+}
+
+function updateInfo() {
+  meLabel.textContent = "شما: " + myName + (myRole ? " (" + myRole + ")" : "");
+  oppLabel.textContent = opponent.name
+    ? "حریف: " + opponent.name + " (" + opponent.role + ") " + (opponent.online ? "🟢" : "🔴")
+    : "حریف: —";
+  roomLabel.textContent = "🏠 " + roomId;
+}
+
+function checkWinner(b) {
+  for (const w of WINS) {
+    const [a, c, d] = w;
+    if (b[a] && b[a] === b[c] && b[a] === b[d]) return { winner: b[a], line: w };
+  }
+  return b.every(x => x) ? { winner: "draw", line: [] } : null;
+}
+
+function applyMove(cell, role) {
+  if (gameOver || board[cell] || role !== currentTurn) return;
+  board[cell] = role;
+  currentTurn = role === "X" ? "O" : "X";
+  renderBoard();
+  const result = checkWinner(board);
+  if (result) {
+    gameOver = true;
+    if (result.winner === "draw") {
+      turnBar.className = "draw";
+      turnBar.textContent = "🤝 مساوی!";
+    } else {
+      const iWon = result.winner === myRole;
+      turnBar.className = iWon ? "win" : "lose";
+      turnBar.textContent = iWon ? "🎉 بردی!" : "😢 باختی!";
+      result.line.forEach(i => boardEl.children[i]?.classList.add("win"));
+    }
+  } else {
+    updateTurnBar();
+  }
+}
+
+function makeMove(cell) {
+  if (gameOver || !myRole || board[cell] || currentTurn !== myRole) return;
+  applyMove(cell, myRole);
+  send({ type: "move", cell, role: myRole, from: myName });
+}
+
+function requestReset() {
+  if (!opponent.online) return;
+  send({ type: "reset", from: myName });
+  doReset();
+}
+
+function doReset() {
+  board = Array(9).fill("");
+  currentTurn = "X";
+  gameOver = false;
+  renderBoard();
+  updateTurnBar();
+}
+
+// تابع اختصاصی برای ارسال سیگنال حضور
+function sendPresence() {
+  if (!roomId || !myRole) return;
+  send({ type: "presence", from: myName, role: myRole });
+}
+
+function startPresence() {
+  sendPresence();
+  presenceTimer = setInterval(sendPresence, PRESENCE_INTERVAL_MS);
+}
+
+function stopPresence() {
+  if (presenceTimer) clearInterval(presenceTimer);
+  presenceTimer = null;
+}
+
+function handleIncoming(msg) {
+  if (!msg) return;
+
+  // دریافت پیام حضور از حریف
+  if (msg.type === "presence") {
+    opponent = { name: msg.from, role: msg.role, online: true };
+    
+    // اگر من هنوز نقش ندارم، نقش مخالف حریف را بردار
+    if (!myRole) {
+      myRole = msg.role === "X" ? "O" : "X";
+      updateInfo(); updateTurnBar();
+      sendPresence(); // بلافاصله به حریف جواب بده
+    }
+    updateInfo(); updateTurnBar();
+    return;
+  }
+
+  if (msg.type === "move") { applyMove(msg.cell, msg.role); return; }
+  if (msg.type === "reset") { doReset(); return; }
+}
+
+function connect() {
+  if (ws) { try { ws.close(); } catch (e) {} }
+  const url = SERVER_URL + "?room=" + encodeURIComponent(roomId);
+  ws = new WebSocket(url);
+
+  ws.onopen = () => {
+    turnBar.textContent = "🟢 متصل به سرور";
+    sendPresence(); // به محض اتصال، حضور خود را اعلام کن
+    startPresence(); // شروع تایمر ارسال حضور
+  };
+
+  ws.onmessage = (ev) => {
+    const msg = safeJson(ev.data);
+    if (msg) handleIncoming(msg);
+  };
+
+  ws.onerror = () => {
+    turnBar.textContent = "🟠 خطا در اتصال. تلاش مجدد...";
+  };
+
+  ws.onclose = () => {
+    turnBar.textContent = "🔴 اتصال قطع شد. تلاش مجدد...";
+    stopPresence();
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connect, RECONNECT_DELAY_MS);
+  };
+}
+
+window.joinGame = function () {
+  errorEl.textContent = "";
+  const name = nameInput.value.trim();
+  const room = roomInput.value.trim().toLowerCase().replace(/[^a-z0-9\-_]/g, "");
+
+  if (!name) return errorEl.textContent = "نام کاربری را وارد کنید.";
+  if (!room) return errorEl.textContent = "کد اتاق را وارد کنید.";
+  if (room.length < 3) return errorEl.textContent = "کد اتاق حداقل ۳ کاراکتر.";
+
+  myName = name; mySessionId = makeId(); roomId = room;
+  myRole = "X"; // نفر اول پیش‌فرض X است
+
+  loginScreen.classList.add("hidden");
+  gameScreen.classList.remove("hidden");
+
+  doReset(); updateInfo(); updateTurnBar(); connect();
+};
+
+window.logout = function () {
+  stopPresence();
+  if (ws) { try { ws.close(); } catch (e) {} ws = null; }
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  board = Array(9).fill(""); gameOver = false; myRole = null;
+  opponent = { name: "", role: null, online: false };
+  myName = mySessionId = roomId = "";
+  gameScreen.classList.add("hidden"); loginScreen.classList.remove("hidden");
+  roomInput.value = "";
+};
+
+window.copyRoomLink = function () {
+  if (location.protocol === "file:") return turnBar.textContent = "❌ برای کپی لینک، سایت را روی هاست بگذارید.";
+  const url = location.origin + location.pathname + "?room=" + encodeURIComponent(roomId);
+  navigator.clipboard?.writeText(url).then(
+    () => turnBar.textContent = "✅ لینک اتاق کپی شد",
+    () => turnBar.textContent = "❌ کپی نشد. دستی کپی کنید: " + url
+  );
+};
+
+const params = new URLSearchParams(location.search);
+if (params.get("room")) roomInput.value = params.get("room");
+
+// هنگام بستن صفحه، اتصال را قطع کن
+window.addEventListener("pagehide", () => { if (ws) ws.close(); });
+</script>
+</body>
+</html>
